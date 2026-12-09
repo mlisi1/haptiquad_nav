@@ -29,6 +29,9 @@
        (e.g. `classification_mode:=force`).
        See contact_probe.yaml's "Classification criterion" section. -->
   <arg name="classification_mode" default=""/>
+  <!-- When force mode decides: 'window' (end of classify_time) or 'event'
+       (hardware rule). Blank = contact_probe.yaml's classification_decision. -->
+  <arg name="classification_decision" default=""/>
 
   <param name="/use_sim_time" value="$(arg use_sim_time)"/>
 
@@ -84,6 +87,8 @@
     <rosparam file="$(find haptiquad_nav)/config/contact_probe.yaml" command="load"/>
     <param name="classification_mode" value="$(arg classification_mode)"
            if="$(eval classification_mode != '')"/>
+    <param name="classification_decision" value="$(arg classification_decision)"
+           if="$(eval classification_decision != '')"/>
     <remap from="base_wrench"    to="$(arg wrench_topic)"/>
     <remap from="point_cloud_in" to="$(arg pointcloud_topic)"/>
   </node>

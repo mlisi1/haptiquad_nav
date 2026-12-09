@@ -44,19 +44,28 @@ contact_force_threshold_n: 12.0
 wrench_filter_window: 50        # samples
 
 # ── Speed profiles ────────────────────────────────────────────────
-normal_speed_fraction: 1.0      # fraction of max_vel_x in NORMAL_NAV
-slow_approach_speed: 0.30       # [m/s] absolute, in SLOW_APPROACH state
-probe_speed: 0.4              # [m/s] absolute, in CONTACT_PROBE state
-                               # tuning_sweep_02: solid accuracy 0.2→0.65, 0.3→0.96, 0.4→0.99
-                               # (slower probes are still ramping force when the window closes)
-                               # 0.1 m/s was too slow to push 5 kg / mu=0.05 boxes (~2.5 N friction)
+# Same values as the hardware runs (real_robot contact_probe_robot.yaml), so
+# simulation and robot share one classifier and one timing.
+normal_speed_fraction: 0.5      # fraction of the planner's max_vel_x in NORMAL_NAV (0.6 -> 0.3 m/s);
+                                # >= 1 = no cap. Also the speed a MOVABLE object is pushed at, and
+                                # the classical (probing disabled) arm's cruise speed.
+                                # Window-rule runs (mass_mu_final, timing_final, tuning_sweep_02): 1.0
+slow_approach_speed: 0.15       # [m/s] absolute, in SLOW_APPROACH state (window-rule runs: 0.30)
+probe_speed: 0.12               # [m/s] absolute, in CONTACT_PROBE state (window-rule runs: 0.4)
+                                # Keep <= slow_approach_speed, or the robot speeds up again inside
+                                # probe_distance. Hardware: braking distance from the 2026-11-05 bags.
+                                # With classification_decision: event a slow probe only costs ~1 s
+                                # (tuning_sweep_02, window rule: solid accuracy 0.2→0.65, 0.3→0.96,
+                                # 0.4→0.99 -- slow probes still ramping when the window closes).
 
 # ── Distance triggers ─────────────────────────────────────────────
 # Distance to nearest point in the forward ±45° sector (from 3D cloud).
-slow_approach_distance: 0.7     # [m] NORMAL_NAV → SLOW_APPROACH
-                                # Must be > probe_distance (0.65 m) > cloud_range_min (0.55 m).
-                                # Lowered from 1.0 m to shorten the slow approach phase.
-probe_distance: 0.65            # [m] SLOW_APPROACH → CONTACT_PROBE
+slow_approach_distance: 1.20    # [m] NORMAL_NAV → SLOW_APPROACH (window-rule runs: 0.7)
+                                # Must be > probe_distance > cloud_range_min (0.55 m).
+                                # Hardware: from 0.3 m/s cruise to 0.15 m/s takes ~0.35 m + latency.
+slow_approach_exit_margin: 0.25 # [m] back to NORMAL_NAV only beyond slow_approach_distance + this
+                                # (hardware lidar jitter at the threshold toggled the speed cap)
+probe_distance: 0.70            # [m] SLOW_APPROACH → CONTACT_PROBE (window-rule runs: 0.65)
                                 # Must be > cloud_range_min (0.55 m).
                                 # Robot front ≈ 0.275 m ahead of base → at 0.65 m
                                 # the front is ~0.375 m from the obstacle surface.
@@ -94,7 +103,8 @@ probe_timeout: 20.0             # [s] max time in CONTACT_PROBE before giving up
 contact_hold_time: 0.4          # [s] wrench must exceed threshold for this long
                                 # tuning_sweep_02: at probe_speed 0.4 every hold>=0.4 cell is 100% solid;
                                 # 0.2 is not (0.96). Was 1.0 (contact->decision 1.7 s, now ~1.05 s).
-classify_time: 0.6              # [s] forward push duration during classification
+classify_time: 0.6              # [s] 'window': push duration of the classification window;
+                                # 'event': minimum time in CLASSIFYING before MOVABLE can be called
 
 # ── Classification criterion (ablation toggle) ─────────────────────
 # Which signal decides MOVABLE vs SOLID once the classify_time window closes.
@@ -128,6 +138,22 @@ classification_force_settle_time: 0.2
 # the robot model changes -- the saturation ceiling is a property of those,
 # not a universal constant.
 classification_force_threshold_n: 100.0
+# Simulation keeps 100N (Gazebo push limit ~134-154N); the robot uses 130N
+# (its own wall / sliding-box reference pushes).
+
+# When force mode decides (see contact_probe_manager.py): 'window' = once at
+# the end of classify_time (mass_mu_final, timing_final, tuning_sweep_02);
+# 'event' = SOLID as soon as the force reaches the threshold, MOVABLE once the
+# robot advances again below it with the force flat, SOLID at
+# classification_timeout. Same rule as the hardware runs.
+classification_decision: event
+classification_timeout: 4.0             # [s] 'event' only: no breakaway by then -> SOLID
+classification_force_avg_time: 0.4      # [s] 'event' only: force averaged over this (the window's 0.2-0.6 s span)
+classification_advance_fraction: 0.5    # 'event' only: MOVABLE needs >= this x approach speed
+classification_min_advance_speed: 0.02  # [m/s] 'event' only: floor for the above
+classification_advance_window: 1.0      # [s] 'event' only: speed and force slope over this
+classification_max_force_rate: 20.0     # [N/s] 'event' only: MOVABLE needs the force no longer rising
+odom_frame: odom                        # 'event' only: frame the robot's advance is measured in
 
 # ── Back-up after SOLID detection ─────────────────────────────────
 # After classifying an obstacle as SOLID, the robot reverses briefly so
@@ -140,10 +166,10 @@ robot_radius: 0.55              # [m] must match costmap_common.yaml robot_radiu
 inflation_radius: 0.80          # [m] must match costmap_common.yaml inflation_radius
 backup_extra_margin: 0.25       # [m] clearance beyond the inflation boundary
 
-backup_min_clearance: 0.60      # [m] UNKNOWN-obstacle-only rear safety stop.
+backup_min_clearance: 0.70      # [m] UNKNOWN-obstacle-only rear safety stop (window-rule runs: 0.60).
                                 # Classified solids are excluded from this check.
                                 # Must be > robot_radius (0.55 m).
-backup_speed: 0.70              # [m/s] reverse speed during BACKING_UP state
+backup_speed: 0.30              # [m/s] reverse speed during BACKING_UP state (window-rule runs: 0.70)
 
 backup_time: 5.0               # [s] fallback maximum backup duration.
 

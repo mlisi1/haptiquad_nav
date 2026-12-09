@@ -6,7 +6,9 @@ States:
   NORMAL_NAV    — full speed; original move_base goal active
   SLOW_APPROACH — speed_limit=slow_speed; original goal still active
   CONTACT_PROBE — probe goal sent to move_base; speed_limit=probe_speed; wrench monitored
-  CLASSIFYING   — probe goal still active; displacement measured for classify_time
+  CLASSIFYING   — probe goal still active; force (and displacement) watched until
+                  the decision: end of classify_time ('window') or the first
+                  decisive event ('event', see classification_decision)
   BACKING_UP    — backup goal sent to move_base; speed_limit=backup_speed
 
 contact_probe_manager is NOT in the velocity pipeline.  It manages move_base goals
@@ -85,6 +87,10 @@ class ContactProbeManager:
         self._slow_speed   = rospy.get_param('~slow_approach_speed', 0.20)
         self._probe_speed  = rospy.get_param('~probe_speed', 0.05)
         self._slow_dist    = rospy.get_param('~slow_approach_distance', 1.0)
+        # Leave SLOW_APPROACH only beyond slow_dist + this margin, so lidar
+        # noise around slow_dist doesn't toggle the speed cap (hardware: up to
+        # 3 switches/s with the obstacle at 1.18-1.31 m).
+        self._slow_exit_margin = rospy.get_param('~slow_approach_exit_margin', 0.0)
         self._probe_dist   = rospy.get_param('~probe_distance', 0.65)
         self._probe_timeout = rospy.get_param('~probe_timeout', 20.0)
         self._hold_time    = rospy.get_param('~contact_hold_time', 1.0)
@@ -121,9 +127,51 @@ class ContactProbeManager:
         # Treat this as a starting point: refine using the sweep's own
         # force_vs_static_friction / confusion-matrix plots once you have data.
         self._force_threshold_n = rospy.get_param('~classification_force_threshold_n', 127.8)
-        rospy.loginfo('[ContactProbe] classification_mode=%s (force_threshold=%.1fN, settle=%.1fs)',
-                      self._classification_mode, self._force_threshold_n, self._force_settle_time)
+        # When force mode decides. 'window': once, at the end of classify_time,
+        #   on the mean force from settle_time on (the first simulation runs:
+        #   mass_mu_final, timing_final, tuning_sweep_02).
+        # 'event': SOLID as soon as the force (mean of the last
+        #   classification_force_avg_time) reaches the threshold; MOVABLE once,
+        #   after at least classify_time, the robot advances again at >=
+        #   classification_advance_fraction of its approach speed (and >=
+        #   classification_min_advance_speed) with the force still below it and
+        #   no longer rising (slope <= classification_max_force_rate over
+        #   classification_advance_window: a sliding object pushes back with a
+        #   roughly constant force, one still being loaded or tipped doesn't);
+        #   SOLID at classification_timeout. Needed at slow approach speeds,
+        #   where the force is still rising through a fixed window (hardware
+        #   2026-11-05: the same box read 59-96N at 0.05-0.11 m/s and 118N at
+        #   0.19 m/s), so 'window' would call a slowly-approached wall MOVABLE.
+        #   Same rule on the robot and in simulation. Displacement mode always
+        #   uses the window.
+        self._classify_decision = rospy.get_param('~classification_decision', 'window')
+        if self._classify_decision not in ('window', 'event'):
+            rospy.logwarn("[ContactProbe] Unknown classification_decision '%s' -- using 'window'.",
+                          self._classify_decision)
+            self._classify_decision = 'window'
+        self._classify_timeout  = rospy.get_param('~classification_timeout', 4.0)
+        self._force_avg_time    = rospy.get_param('~classification_force_avg_time', 0.4)
+        self._advance_fraction  = rospy.get_param('~classification_advance_fraction', 0.5)
+        self._min_advance_speed = rospy.get_param('~classification_min_advance_speed', 0.02)
+        self._advance_window    = rospy.get_param('~classification_advance_window', 1.0)
+        self._max_force_rate    = rospy.get_param('~classification_max_force_rate', 20.0)
+        # Frame the 'event' rule measures the robot's own advance in (TF
+        # <odom_frame> -> base): continuous, unlike the SLAM pose.
+        self._odom_frame        = rospy.get_param('~odom_frame', 'odom')
+        rospy.loginfo('[ContactProbe] classification_mode=%s decision=%s (force_threshold=%.1fN, settle=%.1fs)',
+                      self._classification_mode, self._classify_decision,
+                      self._force_threshold_n, self._force_settle_time)
         self._backup_speed  = rospy.get_param('~backup_speed', 0.20)
+        # NORMAL_NAV cap: normal_speed_fraction x the planner's max_vel_x
+        # (read from its own parameter); >= 1 means no cap (speed_limit=inf).
+        # Also the speed a MOVABLE object is pushed at after classification,
+        # and the classical (probing disabled) arm's cruise speed.
+        frac = rospy.get_param('~normal_speed_fraction', 1.0)
+        vmax = rospy.get_param(rospy.get_param('~planner_max_vel_x_param',
+                                               '/move_base/HaptiQuadNavPlanner/max_vel_x'), 0.6)
+        self._normal_speed = float('inf') if frac >= 1.0 else max(0.0, frac * vmax)
+        rospy.loginfo('[ContactProbe] NORMAL_NAV speed cap: %s',
+                      'none' if math.isinf(self._normal_speed) else '%.2f m/s' % self._normal_speed)
         _robot_radius      = rospy.get_param('~robot_radius', 0.55)
         _inflation_radius  = rospy.get_param('~inflation_radius', 0.80)
         _backup_margin     = rospy.get_param('~backup_extra_margin', 0.25)
@@ -186,6 +234,14 @@ class ContactProbeManager:
             'tz': collections.deque(maxlen=self._filter_win),
         }
         self._wrench_above_since = None
+
+        # ── 'event' decision bookkeeping ─────────────────────────────────────
+        self._last_odom_yaw = None
+        self._odom_hist = collections.deque(maxlen=80)   # (t, x, y) odom, 10Hz ticks
+        self._approach_speed = None   # odom forward speed before contact onset
+        self._classify_odom_yaw = None
+        self._classify_roll = collections.deque()        # (t, forward force) for 'event'
+        self._classify_slope_buf = collections.deque()   # same, over classification_advance_window
 
         # ── Obstacle distance ─────────────────────────────────────────────────
         self._nearest_obs       = float('inf')
@@ -256,6 +312,13 @@ class ContactProbeManager:
             '/haptiquad_nav/nearest_obstacle_distance', Float64, queue_size=1)
         self._nearest_rear_obs_pub = rospy.Publisher(
             '/haptiquad_nav/nearest_rear_obstacle_distance', Float64, queue_size=1)
+        # One message per decision, published just before leaving CLASSIFYING:
+        # "<MOVABLE|SOLID> <force N> <seconds in CLASSIFYING> <detail>". force
+        # is what the rule compared with the threshold (window: settled mean;
+        # event: mean of the last classification_force_avg_time). Logged by
+        # haptiquad_nav_eval's trial loggers (decision_force_n).
+        self._decision_pub = rospy.Publisher(
+            '/haptiquad_nav/classification_decision', String, queue_size=1, latch=True)
 
         # Reset hook for external harnesses (e.g. haptiquad_nav_eval) that
         # reset the Gazebo world / robot pose between trials. Without this,
@@ -300,6 +363,13 @@ class ContactProbeManager:
                          self._force_settle_time_override_cb, queue_size=1)
         rospy.Subscriber('~wrench_filter_window_override', Float64,
                          self._filter_window_override_cb, queue_size=1)
+        # 'event' decision parameters (tuning sweep).
+        for name, attr in (('classification_force_avg_time', '_force_avg_time'),
+                           ('classification_max_force_rate', '_max_force_rate'),
+                           ('classification_advance_fraction', '_advance_fraction'),
+                           ('classification_timeout', '_classify_timeout')):
+            rospy.Subscriber('~%s_override' % name, Float64,
+                             functools.partial(self._float_override_cb, attr), queue_size=1)
 
         # "Classical" (a priori known obstacle) baseline for
         # haptiquad_nav_eval's timing sweep: injects a ground-truth
@@ -313,8 +383,8 @@ class ContactProbeManager:
         rospy.Subscriber('~inject_known_solid', PolygonStamped,
                          self._inject_known_solid_cb, queue_size=1)
 
-        # Publish uncapped speed at startup
-        self._set_speed_limit(float('inf'))
+        # Publish the NORMAL_NAV speed cap at startup
+        self._set_speed_limit(self._normal_speed)
         self._state_pub.publish(String(data=self._state))
 
         # ── move_base action client ───────────────────────────────────────────
@@ -571,6 +641,63 @@ class ContactProbeManager:
         return abs(self._avg('fx') * math.cos(self._probe_entry_yaw) +
                    self._avg('fy') * math.sin(self._probe_entry_yaw))
 
+    # ── 'event' decision ──────────────────────────────────────────────────────
+
+    def _odom_pose(self):
+        """(x, y, yaw) of base in the odom frame from TF, or None."""
+        try:
+            tr = self._tf_buf.lookup_transform(self._odom_frame, 'base', rospy.Time(0)).transform
+        except (tf2_ros.LookupException, tf2_ros.ConnectivityException,
+                tf2_ros.ExtrapolationException):
+            return None
+        q = tr.rotation
+        return (tr.translation.x, tr.translation.y,
+                math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z)))
+
+    def _odom_fwd_speed(self, t0, t1, yaw):
+        """Mean speed along yaw between t0 and t1 from _odom_hist, or None."""
+        pts = [h for h in self._odom_hist if t0 <= h[0] <= t1]
+        if len(pts) < 2 or pts[-1][0] - pts[0][0] < 0.5 * (t1 - t0):
+            return None
+        dx, dy = pts[-1][1] - pts[0][1], pts[-1][2] - pts[0][2]
+        return (dx * math.cos(yaw) + dy * math.sin(yaw)) / (pts[-1][0] - pts[0][0])
+
+    def _event_decision(self, elapsed):
+        """classification_decision='event', called every CLASSIFYING tick.
+        Returns None (keep pushing) or (is_movable, force, detail), force being
+        the mean of the last classification_force_avg_time."""
+        now = rospy.Time.now().to_sec()
+        if elapsed < self._force_settle_time:
+            return None
+        f_now = self._wrench_forward_mag()
+        self._classify_roll.append((now, f_now))
+        self._classify_slope_buf.append((now, f_now))
+        while self._classify_roll and self._classify_roll[0][0] < now - self._force_avg_time:
+            self._classify_roll.popleft()
+        while self._classify_slope_buf and self._classify_slope_buf[0][0] < now - self._advance_window:
+            self._classify_slope_buf.popleft()
+        f_roll = sum(f for _, f in self._classify_roll) / len(self._classify_roll)
+        if f_roll >= self._force_threshold_n:
+            return (False, f_roll, 'event: force %.1fN >= %.1fN after %.2fs'
+                    % (f_roll, self._force_threshold_n, elapsed))
+        if elapsed >= self._classify_time and self._classify_odom_yaw is not None:
+            v = self._odom_fwd_speed(now - self._advance_window, now, self._classify_odom_yaw)
+            v_app = self._approach_speed if self._approach_speed is not None else self._probe_speed
+            v_min = max(self._advance_fraction * v_app, self._min_advance_speed)
+            rate = None
+            buf = self._classify_slope_buf
+            if len(buf) >= 4 and buf[-1][0] - buf[0][0] >= 0.75 * self._advance_window:
+                tt = np.array([b[0] for b in buf]); ff = np.array([b[1] for b in buf])
+                rate = float(np.polyfit(tt - tt[0], ff, 1)[0])
+            if v is not None and v >= v_min and rate is not None and rate <= self._max_force_rate:
+                return (True, f_roll, 'event: advancing %.3f m/s >= %.3f m/s (approach %.3f), force '
+                        '%.1fN < %.1fN and flat (%+.0f N/s) after %.2fs'
+                        % (v, v_min, v_app, f_roll, self._force_threshold_n, rate, elapsed))
+        if elapsed >= self._classify_timeout:
+            return (False, f_roll, 'event: timeout %.1fs without advancing (force %.1fN)'
+                    % (elapsed, f_roll))
+        return None
+
     # ── Speed limit ───────────────────────────────────────────────────────────
 
     def _set_speed_limit(self, v):
@@ -750,7 +877,7 @@ class ContactProbeManager:
         self._state_pub.publish(String(data=new_state))
 
         if new_state == NORMAL_NAV:
-            self._set_speed_limit(float('inf'))
+            self._set_speed_limit(self._normal_speed)
             self._goal_needs_resend = False
             if prev_state in (CONTACT_PROBE, CLASSIFYING, BACKING_UP):
                 self._send_goal()   # preempts any active goal implicitly
@@ -778,6 +905,18 @@ class ContactProbeManager:
         elif new_state == CLASSIFYING:
             self._classify_start_pos     = (self._robot_x, self._robot_y)
             self._classify_force_samples = []
+            self._classify_roll.clear()
+            self._classify_slope_buf.clear()
+            # Odom heading and approach speed for the 'event' decision: speed
+            # from 1.5 to 0.5 s before the wrench first crossed the contact
+            # threshold (_wrench_above_since, still set here) -- the last half
+            # second is already slowed by the contact itself.
+            self._classify_odom_yaw = self._last_odom_yaw
+            self._approach_speed = None
+            if self._wrench_above_since is not None and self._classify_odom_yaw is not None:
+                t_on = self._wrench_above_since.to_sec()
+                self._approach_speed = self._odom_fwd_speed(t_on - 1.5, t_on - 0.5,
+                                                            self._classify_odom_yaw)
             # Probe goal stays active; speed_limit stays at probe_speed.
 
         elif new_state == BACKING_UP:
@@ -810,9 +949,11 @@ class ContactProbeManager:
         self._last_goal = None
         self._backup_cooldown_until = rospy.Time(0)
         self._contact_point = None
+        self._odom_hist.clear()
+        self._approach_speed = None
         self._state = NORMAL_NAV
         self._state_enter_time = rospy.Time.now()
-        self._set_speed_limit(float('inf'))
+        self._set_speed_limit(self._normal_speed)
         self._state_pub.publish(String(data=NORMAL_NAV))
         self._publish_obstacles()          # republish now-empty cloud -- clears the latch
         self._publish_movable_obstacles()  # same
@@ -831,7 +972,7 @@ class ContactProbeManager:
             self._mb_client.cancel_all_goals()
             self._state = NORMAL_NAV
             self._state_enter_time = rospy.Time.now()
-            self._set_speed_limit(float('inf'))
+            self._set_speed_limit(self._normal_speed)
             self._state_pub.publish(String(data=NORMAL_NAV))
             self._goal_needs_resend = False
         rospy.loginfo('[ContactProbe] probing_enabled=%s', req.data)
@@ -860,6 +1001,9 @@ class ContactProbeManager:
 
     def _force_settle_time_override_cb(self, msg):
         self._force_settle_time = msg.data
+
+    def _float_override_cb(self, attr, msg):
+        setattr(self, attr, msg.data)
 
     @_synchronized
     def _filter_window_override_cb(self, msg):
@@ -965,7 +1109,7 @@ class ContactProbeManager:
         if not self._probing_enabled:
             # Bypass mode (haptiquad_nav_eval timing harness only, see
             # _set_probing_enabled_cb) -- state is already pinned at
-            # NORMAL_NAV/speed_limit=inf from the moment it was disabled;
+            # NORMAL_NAV/speed_limit=normal speed from the moment it was disabled;
             # skip the state machine and nearest-obstacle telemetry entirely.
             return
 
@@ -979,6 +1123,14 @@ class ContactProbeManager:
         self._nearest_rear_obs_pub.publish(Float64(data=self._nearest_rear_obs))
 
         state = self._state
+        # Every active tick (not only while probing): the 'event' decision
+        # needs the approach speed from before contact, and contact often
+        # comes right as CONTACT_PROBE starts.
+        if self._classify_decision == 'event':
+            op = self._odom_pose()
+            if op is not None:
+                self._odom_hist.append((now.to_sec(), op[0], op[1]))
+                self._last_odom_yaw = op[2]
 
         if state == NORMAL_NAV:
             # Goal watchdog: if move_base aborted the goal we just resent, try again.
@@ -996,7 +1148,7 @@ class ContactProbeManager:
                 self._enter(SLOW_APPROACH)
 
         elif state == SLOW_APPROACH:
-            if self._nearest_obs > self._slow_dist:
+            if self._nearest_obs > self._slow_dist + self._slow_exit_margin:
                 self._enter(NORMAL_NAV)
             elif (self._nearest_obs <= self._probe_dist and
                     abs(self._nearest_obs_angle) <= self._probe_heading_thr):
@@ -1055,7 +1207,10 @@ class ContactProbeManager:
             if elapsed >= self._force_settle_time:
                 self._classify_force_samples.append(self._wrench_forward_mag())
 
-            if elapsed >= self._classify_time:
+            event_rule = (self._classification_mode == 'force' and
+                          self._classify_decision == 'event')
+            event = self._event_decision(elapsed) if event_rule else None
+            if event is not None or (not event_rule and elapsed >= self._classify_time):
                 dx = self._robot_x - self._classify_start_pos[0]
                 dy = self._robot_y - self._classify_start_pos[1]
                 forward = (dx * math.cos(self._probe_entry_yaw) +
@@ -1071,14 +1226,21 @@ class ContactProbeManager:
                 # always computed and logged so a run's classify_time samples one
                 # criterion while the other is still visible for offline comparison,
                 # but only the selected one drives the MOVABLE/SOLID decision.
-                if self._classification_mode == 'force':
+                if event is not None:
+                    is_movable, decision_force, decision_detail = event
+                elif self._classification_mode == 'force':
                     is_movable = w_settled < self._force_threshold_n
+                    decision_force = w_settled
                     decision_detail = 'force-mode: w_settled=%.1fN vs thr=%.1fN' % (
                         w_settled, self._force_threshold_n)
                 else:
                     is_movable = forward > movable_threshold
+                    decision_force = w_settled
                     decision_detail = 'displacement-mode: Δfwd=%.3fm vs %.3fm' % (
                         forward, movable_threshold)
+                self._decision_pub.publish(String(data='%s %.2f %.3f %s' % (
+                    'MOVABLE' if is_movable else 'SOLID', decision_force, elapsed,
+                    decision_detail)))
 
                 if is_movable:
                     rospy.loginfo(
