@@ -89,6 +89,18 @@ obstacle_assumed_depth: 0.5     # [m] test-world cubes are 0.5 m deep
 # its lateral-length sweep (see haptiquad_nav_eval/config/timing_sweep.yaml).
 solid_refine_capture_radius: 0.75   # [m]
 
+# ── Grass mode ────────────────────────────────────────────────────
+# For passable clutter the lidar sees everywhere (tall grass). Off in every
+# experiment so far (simulation sweeps and hardware runs). When on: a probe
+# that reaches its goal with no contact resumes the user goal at once; the
+# contact point comes from the robot pose at contact, not the lidar; the
+# solid mark starts there and is at most grass_max_face_width wide; the rear
+# lidar stop during BACKING_UP is off (the collision stop still applies,
+# after collision_backup_grace_s). Untested.
+grass_mode: false
+grass_contact_offset: 0.55      # [m] base -> obstacle face at contact (robot: ~0.55 m)
+grass_max_face_width: 1.0       # [m]
+
 # ── Timing ────────────────────────────────────────────────────────
 probe_timeout: 20.0             # [s] max time in CONTACT_PROBE before giving up
                                 # Suspended once wrench exceeds threshold.

@@ -63,6 +63,25 @@ The robot pose in `contact_probe_manager` and `debug_costmap` comes from TF
    the 5 s. The log line `Calibrated: bias ... wrench rate ...` gives the
    numbers to check.
 
+## Grass mode (untested)
+
+`navigation.launch grass_mode:=true` is for passable clutter the lidar sees
+all around, like tall grass: the robot then probes almost all the time. Off by
+default, and off in every simulation sweep and hardware run so far. When on:
+
+- a probe that reaches its goal with no contact resumes the user goal at once
+  (otherwise the robot stands until `probe_timeout`, 20 s);
+- the contact point is the robot pose at contact + `grass_contact_offset`
+  (0.55 m) along the approach, not the lidar distance at probe entry;
+- the solid mark starts at that point and is at most `grass_max_face_width`
+  (1.0 m) wide, since most lidar returns near the obstacle are grass;
+- `BACKING_UP` skips the rear lidar stop (`backup_min_clearance`): the grass
+  behind is always closer. The rear is covered only by the collision stop, and
+  only after `collision_backup_grace_s` (1.5 s, ~0.45 m at 0.3 m/s).
+
+The contact and collision thresholds are unchanged: grass drag at probe speed
+is expected to stay below them, but has not been measured.
+
 ## What stops the robot
 
 Velocity commands reach twist_mux only through `cmd_vel_gate`. It forwards a

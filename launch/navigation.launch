@@ -44,6 +44,8 @@
   <!-- MOVABLE/SOLID criterion override ('force' | 'displacement'); blank =
        contact_probe.yaml. See its "Classification criterion" section. -->
   <arg name="classification_mode" default=""/>
+  <!-- Tall-grass behaviour (see contact_probe.yaml "Grass mode"). Untested. -->
+  <arg name="grass_mode"        default="false"/>
   <!-- haptiquad_nav_eval sweeps only: enables contact_probe_manager's
        reset/override/injection hooks. Never on the robot. -->
   <arg name="eval_mode"         default="false"/>
@@ -87,6 +89,7 @@
                                    rviz:=$(arg rviz)
                                    rviz_config:=$(arg rviz_config)
                                    classification_mode:='$(arg classification_mode)'
+                                   grass_mode:=$(arg grass_mode)
                                    eval_mode:=$(arg eval_mode)"/>
   </node>
 </launch>

@@ -21,6 +21,7 @@
   <arg name="rviz"/>
   <arg name="rviz_config"/>
   <arg name="classification_mode" default=""/>
+  <arg name="grass_mode" default="false"/>
   <arg name="eval_mode"/>
   <arg name="robot" value="$(eval platform == 'robot')"/>
 
@@ -78,6 +79,7 @@
     <param name="classification_mode" value="$(arg classification_mode)"
            if="$(eval classification_mode != '')"/>
     <param name="eval_mode" value="$(arg eval_mode)"/>
+    <param name="grass_mode" value="$(arg grass_mode)"/>
     <param name="nav_frame" value="$(arg nav_frame)"/>
     <remap from="base_wrench"    to="$(arg wrench_topic)"/>
     <remap from="point_cloud_in" to="$(arg pointcloud_topic)"/>

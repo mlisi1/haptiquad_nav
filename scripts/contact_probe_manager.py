@@ -284,6 +284,27 @@ class ContactProbeManager:
         # below) for obstacles much longer than the ~0.5m test-world default.
         self._refine_capture_r = rospy.get_param('~solid_refine_capture_radius', 0.75)
 
+        # ── Grass mode (off by default; not used in any experiment) ─────────
+        # For terrain where the lidar sees passable clutter (tall grass) all
+        # around, so the robot is probing almost all the time:
+        #   - a probe that reaches its goal without contact resumes the user
+        #     goal at once instead of standing until probe_timeout;
+        #   - the contact point is taken from where the robot is when contact
+        #     is confirmed (base + grass_contact_offset along the approach),
+        #     not from the lidar distance at probe entry (that was grass);
+        #   - the solid mark starts at that contact point and its face is
+        #     capped at grass_max_face_width around it (lidar returns near the
+        #     obstacle are mostly grass);
+        #   - BACKING_UP ignores the rear lidar check (grass is always within
+        #     backup_min_clearance); the collision stop still covers the rear.
+        self._grass_mode = rospy.get_param('~grass_mode', False)
+        self._grass_contact_offset = rospy.get_param('~grass_contact_offset', 0.55)
+        self._grass_max_face_w = rospy.get_param('~grass_max_face_width', 1.0)
+        if self._grass_mode:
+            rospy.logwarn('[ContactProbe] grass_mode ON (contact offset %.2fm, max face %.2fm, '
+                          'rear lidar check off during backup)',
+                          self._grass_contact_offset, self._grass_max_face_w)
+
         # ── Probing bypass (haptiquad_nav_eval timing-comparison harness only) ──
         # Always True in normal operation and for the existing mass/mu sweep --
         # only haptiquad_nav_eval's timing_sweep_orchestrator.py ever calls
@@ -1138,6 +1159,16 @@ class ContactProbeManager:
             depth_front = float(proj_depth.min())
             face_lo = float(proj_face.min())
             face_hi = float(proj_face.max())
+            if self._grass_mode:
+                # Returns between robot and obstacle are grass: the face is
+                # where the robot touched it, and only ~grass_max_face_width wide.
+                depth_front = cx_known * dx + cy_known * dy
+                c_face = cx_known * px + cy_known * py
+                half = 0.5 * self._grass_max_face_w
+                face_lo = max(face_lo, c_face - half)
+                face_hi = min(face_hi, c_face + half)
+                if face_hi <= face_lo:
+                    face_lo, face_hi = c_face - half, c_face + half
 
             # Dense grid covering front-face width × assumed depth.
             step = 0.05
@@ -1258,6 +1289,11 @@ class ContactProbeManager:
             self._set_speed_limit(self._probe_speed)
 
         elif new_state == CLASSIFYING:
+            if self._grass_mode:
+                self._contact_point = (
+                    self._robot_x + self._grass_contact_offset * math.cos(self._probe_entry_yaw),
+                    self._robot_y + self._grass_contact_offset * math.sin(self._probe_entry_yaw),
+                    0.0)
             self._classify_start_pos     = (self._robot_x, self._robot_y)
             self._classify_force_samples = []
             self._classify_roll.clear()
@@ -1684,6 +1720,12 @@ class ContactProbeManager:
                 rospy.logwarn('[ContactProbe] Probe goal aborted/recalled — resuming nav.')
                 self._enter(NORMAL_NAV)
                 return
+            if (self._grass_mode and mb_state == GoalStatus.SUCCEEDED and
+                    self._wrench_above_since is None):
+                rospy.loginfo('[ContactProbe] grass_mode: probe goal reached without contact '
+                              '(%.1fs) — resuming nav.', self._elapsed())
+                self._enter(NORMAL_NAV)
+                return
 
             if self._wrench_above_threshold():
                 if self._wrench_above_since is None:
@@ -1804,8 +1846,9 @@ class ContactProbeManager:
                     self._enter(BACKING_UP)
 
         elif state == BACKING_UP:
-            # Rear unknown-obstacle safety stop
-            if self._nearest_rear_obs <= self._backup_min_clear:
+            # Rear unknown-obstacle safety stop (off in grass_mode: the grass
+            # behind is always this close; the collision stop covers the rear)
+            if not self._grass_mode and self._nearest_rear_obs <= self._backup_min_clear:
                 rospy.logwarn(
                     '[ContactProbe] Rear obstacle (%.2fm ≤ %.2fm) — ending backup.',
                     self._nearest_rear_obs, self._backup_min_clear)
