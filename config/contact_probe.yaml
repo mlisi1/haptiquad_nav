@@ -78,7 +78,14 @@ probe_heading_max_deg: 25.0     # [deg] half-angle; tighten to reduce false trig
 # How far past the detected obstacle face to place the probe goal.
 # Ensures the carrot planner drives the robot into the object so movable obstacles
 # actually get pushed.  goal_dist = obs_dist + probe_push_depth.
-probe_push_depth: 0.7           # [m]
+probe_push_depth: 1.5           # [m] SIMULATION ONLY (robot and window-rule runs: 0.7).
+# With 0.7 the probe goal is ~1.3 m away at probe entry, inside the planner's
+# slow_down_dist (1.5 m), so the push runs at ~0.87 x probe_speed. In Gazebo the
+# robot cannot break a sliding object free below ~0.1 m/s (2026-12-09 smoke
+# test: 20 kg mu 0.2 box crept at 5 mm/s while the force rose to 100 N -> SOLID;
+# at 0.105 m/s it slid at ~42 N -> MOVABLE). 1.5 keeps the goal outside the ramp,
+# so the push speed is probe_speed. On hardware 0.7 (push ~0.10 m/s) slid boxes.
+# See SIM_VS_ROBOT.md.
 
 # ── Map update ────────────────────────────────────────────────────
 mark_radius: 0.15                # [m] radius used by the provisional-ring fallback
