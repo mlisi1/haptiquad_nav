@@ -91,7 +91,8 @@ solid_refine_capture_radius: 0.75   # [m]
 
 # ── Grass mode ────────────────────────────────────────────────────
 # For passable clutter the lidar sees everywhere (tall grass). Off in every
-# experiment so far (simulation sweeps and hardware runs). When on: a probe
+# experiment so far (simulation sweeps and hardware runs). When on: probes
+# head along the user goal's global plan instead of the robot's yaw; a probe
 # that reaches its goal with no contact resumes the user goal at once; the
 # contact point comes from the robot pose at contact, not the lidar; the
 # solid mark starts there and is at most grass_max_face_width wide; the rear
@@ -100,6 +101,7 @@ solid_refine_capture_radius: 0.75   # [m]
 grass_mode: false
 grass_contact_offset: 0.55      # [m] base -> obstacle face at contact (robot: ~0.55 m)
 grass_max_face_width: 1.0       # [m]
+grass_probe_lookahead: 1.0      # [m] probes head to the user plan this far ahead, not along the yaw
 
 # ── Timing ────────────────────────────────────────────────────────
 probe_timeout: 20.0             # [s] max time in CONTACT_PROBE before giving up

@@ -69,6 +69,8 @@ The robot pose in `contact_probe_manager` and `debug_costmap` comes from TF
 all around, like tall grass: the robot then probes almost all the time. Off by
 default, and off in every simulation sweep and hardware run so far. When on:
 
+- probes head along the user goal's global plan (`grass_probe_lookahead`,
+  1.0 m ahead), not along the robot's yaw, so repeated probes follow the route;
 - a probe that reaches its goal with no contact resumes the user goal at once
   (otherwise the robot stands until `probe_timeout`, 20 s);
 - the contact point is the robot pose at contact + `grass_contact_offset`

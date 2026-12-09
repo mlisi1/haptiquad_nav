@@ -34,7 +34,7 @@ from geometry_msgs.msg import (WrenchStamped, PoseStamped, Quaternion,
                                 PoseWithCovarianceStamped, PolygonStamped,
                                 Twist, TwistStamped)
 from sensor_msgs.msg import PointCloud2, PointField
-from nav_msgs.msg import Odometry
+from nav_msgs.msg import Odometry, Path
 from move_base_msgs.msg import MoveBaseAction, MoveBaseGoal, MoveBaseActionResult
 from actionlib_msgs.msg import GoalStatus, GoalStatusArray
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
@@ -300,6 +300,12 @@ class ContactProbeManager:
         self._grass_mode = rospy.get_param('~grass_mode', False)
         self._grass_contact_offset = rospy.get_param('~grass_contact_offset', 0.55)
         self._grass_max_face_w = rospy.get_param('~grass_max_face_width', 1.0)
+        # Probes head along the user goal's global plan (this far ahead of the
+        # plan point closest to the robot), not the robot's yaw: in grass the
+        # robot probes all along the route, so yaw-aligned probes drift off it.
+        self._grass_probe_lookahead = rospy.get_param('~grass_probe_lookahead', 1.0)
+        self._grass_plan_topic = rospy.get_param('~grass_plan_topic', '/move_base/GlobalPlanner/plan')
+        self._user_plan = None        # (N,2) nav_frame, latest plan to the user goal
         if self._grass_mode:
             rospy.logwarn('[ContactProbe] grass_mode ON (contact offset %.2fm, max face %.2fm, '
                           'rear lidar check off during backup)',
@@ -522,6 +528,8 @@ class ContactProbeManager:
         rospy.Subscriber('base_wrench',       WrenchStamped,              self._wrench_cb,  queue_size=1)
         rospy.Subscriber('point_cloud_in',    PointCloud2,                self._cloud_cb,   queue_size=1)
         rospy.Subscriber('odom_in',           Odometry,                   self._odom_cb,    queue_size=1)
+        if self._grass_mode:
+            rospy.Subscriber(self._grass_plan_topic, Path, self._plan_cb, queue_size=1)
         if self._cancel_unowned:
             rospy.Subscriber('/move_base/status', GoalStatusArray, self._mb_status_cb, queue_size=1)
         if self._op_enabled:
@@ -824,6 +832,48 @@ class ContactProbeManager:
             [q.x, q.y, q.z, q.w])
         stamp = tr.header.stamp
         self._last_pose_t = stamp if not stamp.is_zero() else rospy.Time.now()
+
+    @_synchronized
+    def _plan_cb(self, msg):
+        """grass_mode: keep the latest global plan that ends at the user goal
+        (plans to probe/backup goals are ignored), in nav_frame."""
+        if self._last_goal is None or len(msg.poses) < 2 or \
+                self._state not in (NORMAL_NAV, SLOW_APPROACH):
+            return
+        off = self._frame_in_nav(msg.header.frame_id)
+        if off is None:
+            return
+        ox, oy, oyaw = off
+        c, s_ = math.cos(oyaw), math.sin(oyaw)
+        pts = np.array([[p.pose.position.x, p.pose.position.y] for p in msg.poses])
+        pts = np.column_stack((ox + c * pts[:, 0] - s_ * pts[:, 1],
+                               oy + s_ * pts[:, 0] + c * pts[:, 1]))
+        g = self._last_goal.target_pose.pose.position
+        if math.hypot(pts[-1, 0] - g.x, pts[-1, 1] - g.y) > 0.5:
+            return
+        self._user_plan = pts
+
+    def _grass_probe_heading(self):
+        """grass_mode: heading from the robot to the point grass_probe_lookahead
+        along the user plan past the plan point closest to the robot; the
+        robot's yaw if there is no plan or it is far from the robot."""
+        pts = self._user_plan
+        if pts is None or self._last_goal is None:
+            return self._robot_yaw
+        g = self._last_goal.target_pose.pose.position
+        if math.hypot(pts[-1, 0] - g.x, pts[-1, 1] - g.y) > 0.5:
+            return self._robot_yaw          # plan of an earlier goal
+        d = np.hypot(pts[:, 0] - self._robot_x, pts[:, 1] - self._robot_y)
+        i = int(np.argmin(d))
+        if d[i] > 1.0:
+            return self._robot_yaw
+        seg = np.hypot(np.diff(pts[i:, 0]), np.diff(pts[i:, 1]))
+        j = i + int(np.searchsorted(np.cumsum(seg), self._grass_probe_lookahead))
+        j = min(j, len(pts) - 1)
+        dx, dy = pts[j, 0] - self._robot_x, pts[j, 1] - self._robot_y
+        if math.hypot(dx, dy) < 0.2:
+            return self._robot_yaw
+        return math.atan2(dy, dx)
 
     def _frame_in_nav(self, frame):
         """(x, y, yaw) of `frame` in nav_frame; identity for '' or nav_frame,
@@ -1281,10 +1331,14 @@ class ContactProbeManager:
             obs_dist = self._nearest_obs if math.isfinite(self._nearest_obs) else self._probe_dist
             obs_dist = max(0.1, min(obs_dist, self._probe_dist))
             self._probe_obs_dist  = obs_dist
-            self._contact_point   = (self._robot_x + obs_dist * math.cos(self._robot_yaw),
-                                     self._robot_y + obs_dist * math.sin(self._robot_yaw),
+            heading = self._grass_probe_heading() if self._grass_mode else self._robot_yaw
+            self._contact_point   = (self._robot_x + obs_dist * math.cos(heading),
+                                     self._robot_y + obs_dist * math.sin(heading),
                                      0.0)
-            self._probe_entry_yaw = self._robot_yaw
+            self._probe_entry_yaw = heading
+            if self._grass_mode:
+                rospy.loginfo('[ContactProbe] grass_mode: probe heading %.0f deg (robot yaw %.0f deg)',
+                              math.degrees(heading), math.degrees(self._robot_yaw))
             self._send_probe_goal()   # preempts active user/probe goal implicitly
             self._set_speed_limit(self._probe_speed)
 
@@ -1303,6 +1357,10 @@ class ContactProbeManager:
             # threshold (_wrench_above_since, still set here) -- the last half
             # second is already slowed by the contact itself.
             self._classify_odom_yaw = self._last_odom_yaw
+            if self._grass_mode and self._classify_odom_yaw is not None:
+                # The probe heads along the plan, not the yaw: measure the
+                # advance along the probe heading (same offset in odom).
+                self._classify_odom_yaw += self._probe_entry_yaw - self._robot_yaw
             self._approach_speed = None
             if self._wrench_above_since is not None and self._classify_odom_yaw is not None:
                 t_on = self._wrench_above_since.to_sec()
