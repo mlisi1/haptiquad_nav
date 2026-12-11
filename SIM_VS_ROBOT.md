@@ -1,6 +1,6 @@
 # Simulation vs real robot: what differs
 
-`main` = simulation (paper sweeps `*_event`), `real_robot` = hardware. Both use
+`main` = simulation (paper sweeps `*_event2`), `real_robot` = hardware. Both use
 the same HaptiQuad library (`haptiquad` 065ca2c) and wrapper (`haptiquad_ros`
 d14771d), the same planner code and planner/costmap configs, and the same
 classifier code (`classification_decision: event`). Keep this list current
@@ -14,7 +14,7 @@ Identical unless listed here (effective values: `contact_probe.yaml`, plus
 | Parameter | Simulation | Robot | Why |
 |---|---|---|---|
 | `classification_force_threshold_n` | 100 N | 130 N | Each from its own reference pushes: Gazebo push limit ~134-154 N, mass/mu sweep boundary; robot: sliding 27 kg box 75-111 N vs wall 152-159 N (2026-11-05). |
-| `probe_push_depth` | 1.5 m | 0.7 m | Sim: with 0.7 the planner's slow-down ramp cuts the push to ~0.87 x probe_speed (~0.10 m/s), below which Gazebo boxes don't break free (they creep while the force rises to 100 N -> SOLID). 1.5 m keeps the push at probe_speed (0.12 m/s). Robot: 0.7 slid boxes at ~0.10 m/s. Effect: sim pushes ~20% faster after contact. |
+| `probe_push_depth` | 1.5 m | 0.7 m | Sim: with 0.7 the planner's slow-down ramp cuts the push to ~0.87 x probe_speed (~0.10 m/s). 1.5 m was chosen because boxes seemed not to break free below ~0.1 m/s; the real cause was Gazebo ODE auto-disable (fixed in the eval harness, 2026-12-10), so 0.7 would probably work in sim too. Kept at 1.5 m because the final `*_event2` runs used it. Effect: sim pushes ~20% faster after contact. |
 | Wrench filter | 50 samples | 0.125 s (samples from the measured rate) | Same window at the sim's 400 Hz. |
 | Wrench bias | none | 5 s standing calibration, subtracted (base frame) | Real drive friction / model error gives a constant offset; the sim has none. |
 
